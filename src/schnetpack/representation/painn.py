@@ -6,6 +6,7 @@ import torch.nn.functional as F
 
 import schnetpack.properties as properties
 import schnetpack.nn as snn
+from schnetpack.representation.base import AtomisticRepresentation
 
 
 __all__ = ["PaiNN", "PaiNNInteraction", "PaiNNMixing"]
@@ -117,7 +118,7 @@ class PaiNNMixing(nn.Module):
         return q, mu
 
 
-class PaiNN(nn.Module):
+class PaiNN(AtomisticRepresentation):
     """PaiNN - polarizable interaction neural network
 
     References:
@@ -158,99 +159,95 @@ class PaiNN(nn.Module):
             electronic_embeddings: list of electronic embeddings. E.g. for spin and
                 charge (see spk.nn.embeddings.ElectronicEmbedding)
         """
-        super(PaiNN, self).__init__()
-
-        self.n_atom_basis = n_atom_basis
-        self.n_interactions = n_interactions
-        self.cutoff_fn = cutoff_fn
-        self.cutoff = cutoff_fn.cutoff
-        self.radial_basis = radial_basis
-
-        # initialize embeddings
-        if nuclear_embedding is None:
-            nuclear_embedding = nn.Embedding(100, n_atom_basis)
-        self.embedding = nuclear_embedding
-        if electronic_embeddings is None:
-            electronic_embeddings = []
-        electronic_embeddings = nn.ModuleList(electronic_embeddings)
-        self.electronic_embeddings = electronic_embeddings
+        AtomisticRepresentation.__init__(
+            self,
+            n_atom_basis=n_atom_basis,
+            n_interactions=n_interactions,
+            radial_basis=radial_basis,
+            cutoff_fn=cutoff_fn,
+            activation=activation,
+            nuclear_embedding=nuclear_embedding,
+            electronic_embeddings=electronic_embeddings,
+        )
 
         # initialize filter layers
         self.share_filters = shared_filters
         if shared_filters:
             self.filter_net = snn.Dense(
-                self.radial_basis.n_rbf, 3 * n_atom_basis, activation=None
+                self.radial_basis.n_rbf, 3 * self.n_atom_basis, activation=None
             )
         else:
             self.filter_net = snn.Dense(
                 self.radial_basis.n_rbf,
-                self.n_interactions * n_atom_basis * 3,
+                self.n_interactions * self.n_atom_basis * 3,
                 activation=None,
             )
 
         # initialize interaction blocks
         self.interactions = snn.replicate_module(
             lambda: PaiNNInteraction(
-                n_atom_basis=self.n_atom_basis, activation=activation
+                n_atom_basis=self.n_atom_basis, activation=self.activation
             ),
             self.n_interactions,
             shared_interactions,
         )
         self.mixing = snn.replicate_module(
             lambda: PaiNNMixing(
-                n_atom_basis=self.n_atom_basis, activation=activation, epsilon=epsilon
+                n_atom_basis=self.n_atom_basis, activation=self.activation, epsilon=epsilon
             ),
             self.n_interactions,
             shared_interactions,
         )
-
-    def forward(self, inputs: Dict[str, torch.Tensor]):
-        """
-        Compute atomic representations/embeddings.
-
-        Args:
-            inputs: SchNetPack dictionary of input tensors.
-
-        Returns:
-            torch.Tensor: atom-wise representation.
-            list of torch.Tensor: intermediate atom-wise representations, if
-            return_intermediate=True was used.
-        """
-        # get tensors from input dictionary
+        
+    def atom_embed(self, inputs: Dict[str, torch.Tensor]) -> torch.Tensor:
+        """Build the q_mu z-state: scalar slot (index 0) = atomic embedding, vector slots zero."""
         atomic_numbers = inputs[properties.Z]
-        r_ij = inputs[properties.Rij]
-        idx_i = inputs[properties.idx_i]
-        idx_j = inputs[properties.idx_j]
-        n_atoms = atomic_numbers.shape[0]
+        q_mu = torch.zeros((len(atomic_numbers), 1+3, self.n_atom_basis), device=atomic_numbers.device)
+        x = self.embedding(atomic_numbers)
+        for embedding in self.electronic_embeddings:
+            x = x + embedding(x, inputs)
+        q_mu[:, 0] = x
+        return q_mu
 
-        # compute atom and pair features
+    def geom_embed(self, inputs: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """Precompute pair features and per-layer filters (sliced inside interact)."""
+        r_ij = inputs[properties.Rij]
         d_ij = torch.norm(r_ij, dim=1, keepdim=True)
         dir_ij = r_ij / d_ij
         phi_ij = self.radial_basis(d_ij)
         fcut = self.cutoff_fn(d_ij)
-
         filters = self.filter_net(phi_ij) * fcut[..., None]
+        # n_atoms as 0-d tensor so the dict stays homogeneous Dict[str, Tensor]
+        n_atoms = inputs[properties.Z].shape[0]
+        return {
+            'dir_ij': dir_ij,
+            'filters': filters,
+            'idx_i': inputs[properties.idx_i],
+            'idx_j': inputs[properties.idx_j],
+            'n_atoms': torch.tensor(n_atoms, dtype=torch.long, device=dir_ij.device),
+        }
+
+    def interact(self, geom: Dict[str, torch.Tensor], q_mu: torch.Tensor) -> torch.Tensor:
+        dir_ij = geom['dir_ij']
+        filters = geom['filters']
+        idx_i = geom['idx_i']
+        idx_j = geom['idx_j']
+        n_atoms = int(geom['n_atoms'].item())
+
+        # per-layer filter slices (or repeats if shared)
         if self.share_filters:
-            filter_list = [filters] * self.n_interactions
+            filter_list: List[torch.Tensor] = [filters] * self.n_interactions
         else:
-            filter_list = torch.split(filters, 3 * self.n_atom_basis, dim=-1)
+            filter_list = list(torch.split(filters, 3 * self.n_atom_basis, dim=-1))
 
-        # compute initial embeddings
-        q = self.embedding(atomic_numbers)
-        for embedding in self.electronic_embeddings:
-            q = q + embedding(q, inputs)
-        q = q.unsqueeze(1)
-
-        # compute interaction blocks and update atomic embeddings
-        qs = q.shape
-        mu = torch.zeros((qs[0], 3, qs[2]), device=q.device)
+        q, mu = torch.split(q_mu, [1, 3], dim=1)
         for i, (interaction, mixing) in enumerate(zip(self.interactions, self.mixing)):
             q, mu = interaction(q, mu, filter_list[i], dir_ij, idx_i, idx_j, n_atoms)
             q, mu = mixing(q, mu)
-        q = q.squeeze(1)
+        return torch.cat([q, mu], dim=1)
 
-        # collect results
-        inputs["scalar_representation"] = q
+    def save(self, inputs: Dict[str, torch.Tensor], q_mu: torch.Tensor) -> Dict[str, torch.Tensor]:
+        q, mu = torch.split(q_mu, [1, 3], dim=1)
+        inputs["scalar_representation"] = q.squeeze(1)
         inputs["vector_representation"] = mu
-
         return inputs

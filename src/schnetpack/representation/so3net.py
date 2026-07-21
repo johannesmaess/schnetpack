@@ -8,11 +8,12 @@ import schnetpack.nn as snn
 import schnetpack.nn.so3 as so3
 import schnetpack.properties as properties
 from schnetpack.nn import ElectronicEmbedding
+from schnetpack.representation.base import AtomisticRepresentation
 
 __all__ = ["SO3net"]
 
 
-class SO3net(nn.Module):
+class SO3net(AtomisticRepresentation):
     """
     A simple SO3-equivariant representation using spherical harmonics and
     Clebsch-Gordon tensor products.
@@ -47,93 +48,82 @@ class SO3net(nn.Module):
             electronic_embeddings: list of electronic embeddings. E.g. for spin and
                 charge (see spk.nn.embeddings.ElectronicEmbedding)
         """
-        super(SO3net, self).__init__()
-
-        self.n_atom_basis = n_atom_basis
-        self.n_interactions = n_interactions
+        AtomisticRepresentation.__init__(
+            self,
+            n_atom_basis=n_atom_basis,
+            n_interactions=n_interactions,
+            radial_basis=radial_basis,
+            cutoff_fn=cutoff_fn,
+            activation=activation,
+            nuclear_embedding=nuclear_embedding,
+            electronic_embeddings=electronic_embeddings,
+        )
         self.lmax = lmax
-        self.cutoff_fn = cutoff_fn
-        self.cutoff = cutoff_fn.cutoff
-        self.radial_basis = radial_basis
         self.return_vector_representation = return_vector_representation
-        self.activation = activation
-
-        # initialize embeddings
-        if nuclear_embedding is None:
-            nuclear_embedding = nn.Embedding(100, n_atom_basis)
-        self.embedding = nuclear_embedding
-        if electronic_embeddings is None:
-            electronic_embeddings = []
-        electronic_embeddings = nn.ModuleList(electronic_embeddings)
-        self.electronic_embeddings = electronic_embeddings
 
         # initialize shperical harmonics
         self.sphharm = so3.RealSphericalHarmonics(lmax=lmax)
 
         # initialize filters
         self.so3convs = snn.replicate_module(
-            lambda: so3.SO3Convolution(lmax, n_atom_basis, self.radial_basis.n_rbf),
+            lambda: so3.SO3Convolution(lmax, self.n_atom_basis, self.radial_basis.n_rbf),
             self.n_interactions,
             shared_interactions,
         )
 
         # initialize interaction blocks
         self.mixings1 = snn.replicate_module(
-            lambda: nn.Linear(n_atom_basis, n_atom_basis, bias=False),
+            lambda: nn.Linear(self.n_atom_basis, self.n_atom_basis, bias=False),
             self.n_interactions,
             shared_interactions,
         )
         self.mixings2 = snn.replicate_module(
-            lambda: nn.Linear(n_atom_basis, n_atom_basis, bias=False),
+            lambda: nn.Linear(self.n_atom_basis, self.n_atom_basis, bias=False),
             self.n_interactions,
             shared_interactions,
         )
         self.mixings3 = snn.replicate_module(
-            lambda: nn.Linear(n_atom_basis, n_atom_basis, bias=False),
+            lambda: nn.Linear(self.n_atom_basis, self.n_atom_basis, bias=False),
             self.n_interactions,
             shared_interactions,
         )
         self.gatings = snn.replicate_module(
-            lambda: so3.SO3ParametricGatedNonlinearity(n_atom_basis, lmax),
+            lambda: so3.SO3ParametricGatedNonlinearity(self.n_atom_basis, lmax),
             self.n_interactions,
             shared_interactions,
         )
         self.so3product = so3.SO3TensorProduct(lmax)
 
-    def forward(self, inputs: Dict[str, torch.Tensor]):
-        """
-        Compute atomic representations/embeddings.
 
-        Args:
-            inputs (dict of torch.Tensor): SchNetPack dictionary of input tensors.
-
-        Returns:
-            torch.Tensor: atom-wise representation.
-            list of torch.Tensor: intermediate atom-wise representations, if
-            return_intermediate=True was used.
-        """
-        # get tensors from input dictionary
+    def atom_embed(self, inputs: Dict[str, torch.Tensor]) -> torch.Tensor:
+        """Pad the atomic embedding to (n_atoms, (Lmax+1)^2, n_z) — scalar block + zero L>0 blocks."""
         atomic_numbers = inputs[properties.Z]
-        r_ij = inputs[properties.Rij]
-        idx_i = inputs[properties.idx_i]
-        idx_j = inputs[properties.idx_j]
-
-        # compute atom and pair features
-        d_ij = torch.norm(r_ij, dim=1, keepdim=True)
-        dir_ij = r_ij / d_ij
-
-        Yij = self.sphharm(dir_ij)
-        radial_ij = self.radial_basis(d_ij)
-        cutoff_ij = self.cutoff_fn(d_ij)[..., None]
-
-        # compute initial embeddings
         x0 = self.embedding(atomic_numbers)
         for embedding in self.electronic_embeddings:
             x0 = x0 + embedding(x0, inputs)
         x0 = x0.unsqueeze(1)
+        return so3.scalar2rsh(x0, int(self.lmax))
 
-        # compute interaction blocks and update atomic embeddings
-        x = so3.scalar2rsh(x0, int(self.lmax))
+    def geom_embed(self, inputs: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """Precompute spherical harmonics, radial basis, and cutoff envelope."""
+        r_ij = inputs[properties.Rij]
+        d_ij = torch.norm(r_ij, dim=1, keepdim=True)
+        dir_ij = r_ij / d_ij
+        return {
+            'Yij': self.sphharm(dir_ij),
+            'radial_ij': self.radial_basis(d_ij),
+            'cutoff_ij': self.cutoff_fn(d_ij)[..., None],
+            'idx_i': inputs[properties.idx_i],
+            'idx_j': inputs[properties.idx_j],
+        }
+
+    def interact(self, geom: Dict[str, torch.Tensor], x: torch.Tensor) -> torch.Tensor:
+        Yij = geom['Yij']
+        radial_ij = geom['radial_ij']
+        cutoff_ij = geom['cutoff_ij']
+        idx_i = geom['idx_i']
+        idx_j = geom['idx_j']
+
         for so3conv, mixing1, mixing2, gating, mixing3 in zip(
             self.so3convs, self.mixings1, self.mixings2, self.gatings, self.mixings3
         ):
@@ -145,6 +135,9 @@ class SO3net(nn.Module):
             dx = mixing3(dx)
             x = x + dx
 
+        return x
+
+    def save(self, inputs: Dict[str, torch.Tensor], x: torch.Tensor):
         # collect results
         inputs["scalar_representation"] = x[:, 0]
         inputs["multipole_representation"] = x
